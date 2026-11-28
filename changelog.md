@@ -1,6 +1,15 @@
 Changelog
 =========
 
+4.3.0
+-----
+* Recover from all connection failures without restarting Homebridge: clean
+  disconnects, connection resets, a silently dead connection (no data for 90s),
+  logins that never complete, and failures during startup
+* Avoid duplicate accessory handlers and event listeners after reconnecting
+* Uses elkmon2 2.0.0 (fork), which buffers partial messages, validates all
+  checksums, and cleans up timed-out requests
+
 4.2.6
 -----
 * Don't report the alarm as triggered while the entry delay is running; HomeKit
