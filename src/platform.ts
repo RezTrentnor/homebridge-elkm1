@@ -36,6 +36,11 @@ import {
 } from './types/types';
 import { ElkLeak } from './accessories/ElkLeak';
 
+/** Formats an error from elkmon2 or elsewhere (Error objects, or strings from older code paths) for logging. */
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : `${err}`;
+}
+
 /**
  * Represents the Homebridge dynamic platform plugin for integrating Elk M1 security panels.
  *
@@ -79,9 +84,15 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
   private zoneAccessories: Record<number, ElkInput> = {};
   private garageDoorAccessories: ElkGarageDoor[] = [];
 
-  private initialRetryDelay = 5000;
-  private maxRetryDelay = 30000;
+  private readonly initialRetryDelay = 5000;
+  private readonly maxRetryDelay = 30000;
+  private readonly connectTimeout = 30000;
+  private readonly idleTimeout = 90000;
   private retryDelay = this.initialRetryDelay;
+  private retryTimer?: NodeJS.Timeout;
+  private temperatureTimer?: NodeJS.Timeout;
+  // Accessory handlers by UUID. Handlers subscribe to panel events, so each is created once and reused on reconnect.
+  private readonly handlers = new Map<string, unknown>();
   private hasTemperatureZone = false;
   private connecting = false;
   private connected = false;
@@ -152,13 +163,15 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
       secure,
       userName,
       password,
+      connectTimeout: this.connectTimeout,
+      // The M1XEP sends an XK message every 30s; three missed means the connection is dead.
+      idleTimeout: this.idleTimeout,
     });
 
     this.elk.on('connected', () => {
       this.connecting = false;
       this.connected = true;
       this.discoverDevices();
-      this.retryDelay = this.initialRetryDelay;
     });
 
     this.elk.on('ZC', (msg) => {
@@ -179,19 +192,20 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
       this.log.debug(message);
     });
 
+    // Every way the connection can fail ends up in handleDisconnect(), which schedules a single retry.
+    // A failure usually produces both 'error' and 'end'; handleDisconnect() ignores the duplicate.
     this.elk.on('error', (err) => {
-      this.connected = false;
-      this.connecting = false;
-      this.log.error(
-        `Error connecting to ElkM1 ${err}. Will retry in ${
-          this.retryDelay / 1000
-        }s`,
-      );
-      setTimeout(() => {
-        this.connect();
-      }, this.retryDelay);
-      // this.retryDelay = this.retryDelay * 2; will overflow the int after enough retries.  Use maxRetryDelay to cap the delay.
-      this.retryDelay = Math.min(this.retryDelay * 2, this.maxRetryDelay);
+      this.log.error(`Elk M1 connection error: ${describeError(err)}`);
+      this.handleDisconnect();
+    });
+
+    this.elk.on('end', () => {
+      this.log.warn('Connection to Elk M1 closed');
+      this.handleDisconnect();
+    });
+
+    this.elk.on('parseError', (err, line) => {
+      this.log.debug(`Ignoring malformed message from Elk M1 (${describeError(err)}): ${line}`);
     });
 
     // When this event is fired it means Homebridge has restored all cached accessories from disk.
@@ -309,11 +323,11 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
       }
 
       if (this.hasTemperatureZone) {
-        this.elk.requestTemperature();  // Get initial temperature values
-        this.log.debug('Starting periodic temperature requests');
-        setInterval(() => { 
-          this.elk.requestTemperature();
-        }, 60 * 1000); // every 1 minute
+        this.requestTemperature(); // Get initial temperature values
+        if (!this.temperatureTimer) {
+          this.log.debug('Starting periodic temperature requests');
+          this.temperatureTimer = setInterval(() => this.requestTemperature(), 60 * 1000); // every 1 minute
+        }
       } else {
         this.log.debug('No temperature zones configured');
       }
@@ -334,18 +348,24 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
         }
       }
       this.log.debug('Requesting arming status');
-      this.elk.requestArmingStatus();
+      // The panel accessories update from the AS reply via their own listeners.
+      this.elk.requestArmingStatus().catch((err) => {
+        this.log.warn(`Unable to request arming status: ${describeError(err)}`);
+      });
+      // Only a fully successful startup resets the backoff, so repeated failures after connecting still back off.
+      this.retryDelay = this.initialRetryDelay;
       this.log.info('Startup complete');
     } catch (error) {
-      this.log.error('Error retrieving data from M1 panel');
-      if (error instanceof Error) {
-        this.log.error(error.message);
-      } else {
-        this.log.error(error as string);
-      }
-      this.elk.disconnect();
-      this.connect();
+      this.log.error(`Error retrieving data from M1 panel: ${describeError(error)}`);
+      this.handleDisconnect();
     }
+  }
+
+  /** Requests current temperatures; the temperature accessories update from the reply via their own listeners. */
+  private requestTemperature() {
+    this.elk.requestTemperature().catch((err) => {
+      this.log.debug(`Unable to request temperatures: ${describeError(err)}`);
+    });
   }
 
   /**
@@ -423,148 +443,53 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
   }
 
   /**
-   * Adds a new panel accessory or restores an existing one from cache based on the provided panel definition.
-   *
-   * This method checks if an accessory corresponding to the given panel already exists by generating a UUID
-   * from the panel's area. If the accessory exists, it restores it from cache and updates its context.
-   * Otherwise, it creates a new accessory, initializes it, and registers it with the platform.
+   * Adds the security system accessory for an area (or reuses it after a reconnect).
    *
    * @param device - The definition of the panel to add, containing its configuration and metadata.
    */
   addPanel(device: PanelDefinition) {
     const uuid = this.api.hap.uuid.generate(`ElkPanel${device.area}`);
-    const existingAccessory = this.accessories.find(
-      (accessory) => accessory.UUID === uuid,
-    );
-    if (existingAccessory) {
-      // the accessory already exists
-      this.log.info(
-        'Restoring existing panel from cache:',
-        existingAccessory.displayName,
-      );
-      existingAccessory.context.device = device;
-      new ElkPanel(this, existingAccessory);
-    } else {
-      this.log.info('Adding new Panel:', device.name);
-      const accessory = new this.api.platformAccessory(device.name, uuid);
-      accessory.context.device = device;
-      new ElkPanel(this, accessory);
-      // link the accessory to your platform
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-        accessory,
-      ]);
-    }
+    this.getOrCreateHandler(uuid, device.name, 'panel', device, (accessory) => new ElkPanel(this, accessory));
   }
 
   /**
-   * Adds or restores an output accessory for the given Elk device.
+   * Adds a switch accessory for an M1 output (or reuses it after a reconnect).
    *
-   * This method checks if an accessory corresponding to the provided ElkItem already exists
-   * (based on a generated UUID). If it exists, it restores the accessory from cache and updates
-   * its context. If it does not exist, it creates a new accessory, initializes it, and registers
-   * it with the platform.
-   *
-   * @param device - The ElkItem representing the output device to add or restore.
+   * @param device - The ElkItem representing the output device to add.
    */
   addOutput(device: ElkItem) {
     const uuid = this.api.hap.uuid.generate(`Output${device.id}`);
-    const existingAccessory = this.accessories.find(
-      (accessory) => accessory.UUID === uuid,
-    );
-    if (existingAccessory) {
-      // the accessory already exists
-      this.log.info(
-        'Restoring existing output from cache:',
-        existingAccessory.displayName,
-      );
-      existingAccessory.context.device = device;
-      new ElkOutput(this, existingAccessory);
-    } else {
-      this.log.info('Adding new Output:', device.name);
-      const accessory = new this.api.platformAccessory(device.name, uuid);
-      accessory.context.device = device;
-      new ElkOutput(this, accessory);
-      // link the accessory to your platform
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-        accessory,
-      ]);
-    }
+    this.getOrCreateHandler(uuid, device.name, 'output', device, (accessory) => new ElkOutput(this, accessory));
   }
 
   /**
-   * Adds a temperature zone accessory to the platform.
-   * 
-   * If an accessory for the given device already exists, it restores it from cache and updates its context.
-   * Otherwise, it creates a new temperature sensor accessory and registers it with the platform.
+   * Adds a temperature sensor accessory for an M1ZTS zone (or reuses it after a reconnect).
    *
    * @param device - The ElkZoneDevice representing the temperature zone to add.
    */
   addTemperatureZone(device: ElkZoneDevice) {
     this.hasTemperatureZone = true;
     const uuid = this.api.hap.uuid.generate(`Temperature${device.id}`);
-    const existingAccessory = this.accessories.find(
-      (accessory) => accessory.UUID === uuid,
-    );
-    if (existingAccessory) {
-      // the accessory already exists
-      this.log.info(
-        'Restoring existing temperature sensor from cache:',
-        existingAccessory.displayName,
-      );
-      existingAccessory.context.device = device;
-      new ElkTemperature(this, existingAccessory);
-    } else {
-      this.log.info('Adding new Temperature Sensor:', device.name);
-      const accessory = new this.api.platformAccessory(device.name, uuid);
-      accessory.context.device = device;
-      new ElkTemperature(this, accessory);
-      // link the accessory to your platform
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-        accessory,
-      ]);
-    }
+    this.getOrCreateHandler(uuid, device.name, 'temperature sensor', device, (accessory) => new ElkTemperature(this, accessory));
   }
 
   /**
-   * Adds a task accessory to the platform, either by restoring an existing accessory from cache
-   * or by creating and registering a new one. Associates the provided ElkItem device with the accessory.
+   * Adds a momentary switch accessory for an M1 task (or reuses it after a reconnect).
    *
    * @param device - The ElkItem device to add as a task accessory.
    */
   addTask(device: ElkItem) {
     const uuid = this.api.hap.uuid.generate(`Task${device.id}`);
-    const existingAccessory = this.accessories.find(
-      (accessory) => accessory.UUID === uuid,
-    );
-    if (existingAccessory) {
-      // the accessory already exists
-      this.log.info(
-        'Restoring existing task from cache:',
-        existingAccessory.displayName,
-      );
-      existingAccessory.context.device = device;
-      new ElkTask(this, existingAccessory);
-    } else {
-      this.log.info('Adding new task:', device.name);
-      const accessory = new this.api.platformAccessory(device.name, uuid);
-      accessory.context.device = device;
-      new ElkTask(this, accessory);
-      // link the accessory to your platform
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-        accessory,
-      ]);
-    }
+    this.getOrCreateHandler(uuid, device.name, 'task', device, (accessory) => new ElkTask(this, accessory));
   }
 
   /**
-   * Adds or restores an input accessory (such as contact, motion, smoke, CO, CO2, or leak sensor) for a given Elk zone device.
-   *
-   * If an accessory with the same UUID already exists, it restores the accessory from cache and updates its status.
-   * Otherwise, it creates a new accessory, initializes it, and registers it with the platform.
+   * Adds an input accessory (contact, motion, smoke, CO, CO2, or leak sensor) for a zone, or reuses it after a
+   * reconnect, and updates it with the zone's current status.
    *
    * @param device - The Elk zone device to associate with the accessory.
-   * @param zoneStatus - The current status update for the zone.
-   * @param inputType - The class constructor for the type of input accessory to add (e.g., ElkContact, ElkMotion, etc.).
+   * @param zoneStatus - The current status of the zone.
+   * @param inputType - The class of input accessory to add (e.g., ElkContact, ElkMotion, etc.).
    */
   addInputAccessory(
     device: ElkZoneDevice,
@@ -577,49 +502,16 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
       | typeof ElkCO2
       | typeof ElkLeak,
   ) {
-    const inputDesc = inputType.INPUT_TYPE;
-    const uuid = this.api.hap.uuid.generate(`${inputDesc}${device.id}`);
-    const existingAccessory = this.accessories.find(
-      (accessory) => accessory.UUID === uuid,
-    );
-
-    if (existingAccessory) {
-      // the accessory already exists
-      this.log.info(
-        'Restoring existing accessory from cache:',
-        existingAccessory.displayName,
-      );
-      existingAccessory.context.device = device;
-      const input = new inputType(this, existingAccessory);
-      input.setStatusFromMessage(zoneStatus);
-      this.zoneAccessories[device.id] = input;
-    } else {
-      const accessory = new this.api.platformAccessory(device.name, uuid);
-      this.log.info('Adding new accessory:', device.name);
-
-      // store a copy of the device object in the `accessory.context`
-      // the `context` property can be used to store any data about the accessory you may need
-      accessory.context.device = device;
-
-      // create the accessory handler for the newly create accessory
-      // this is imported from `platformAccessory.ts`
-      const input = new inputType(this, accessory);
-      input.setStatusFromMessage(zoneStatus);
-      this.zoneAccessories[device.id] = input;
-      // link the accessory to your platform
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-        accessory,
-      ]);
-    }
+    // The UUID prefix must not change, or existing HomeKit accessories are orphaned.
+    const uuid = this.api.hap.uuid.generate(`${inputType.INPUT_TYPE}${device.id}`);
+    const input = this.getOrCreateHandler<ElkInput>(
+      uuid, device.name, 'accessory', device, (accessory) => new inputType(this, accessory));
+    input.setStatusFromMessage(zoneStatus);
+    this.zoneAccessories[device.id] = input;
   }
 
   /**
-   * Adds a garage door accessory to the platform.
-   *
-   * This method checks if an accessory for the given `ElkGarageDoorDevice` already exists.
-   * If it exists, it restores the accessory from cache and updates its context.
-   * If it does not exist, it creates a new accessory, stores the device in its context,
-   * creates the accessory handler, and registers the accessory with the platform.
+   * Adds a garage door accessory (or reuses it after a reconnect).
    *
    * @param device - The ElkGarageDoorDevice to add as an accessory.
    */
@@ -629,66 +521,88 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
         ? device.name
         : `Garage door ${device.id}`;
     const uuid = this.api.hap.uuid.generate(`garageDoor${device.id}`);
-    const existingAccessory = this.accessories.find(
-      (accessory) => accessory.UUID === uuid,
-    );
-
-    if (existingAccessory) {
-      // the accessory already exists
-      this.log.info(
-        'Restoring existing garage door from cache:',
-        existingAccessory.displayName,
-      );
-      existingAccessory.context.device = device;
-      const door = new ElkGarageDoor(this, existingAccessory);
-      this.garageDoorAccessories.push(door);
-    } else {
-      this.log.info('Adding new garage door:', device.name);
-
-      // create a new accessory
-      const accessory = new this.api.platformAccessory(device.name, uuid);
-
-      // store a copy of the device object in the `accessory.context`
-      // the `context` property can be used to store any data about the accessory you may need
-      accessory.context.device = device;
-
-      // create the accessory handler for the newly create accessory
-      // this is imported from `platformAccessory.ts`
+    this.getOrCreateHandler(uuid, device.name, 'garage door', device, (accessory) => {
       const door = new ElkGarageDoor(this, accessory);
       this.garageDoorAccessories.push(door);
-      // link the accessory to your platform
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-        accessory,
-      ]);
+      return door;
+    });
+  }
+
+  /**
+   * Starts a connection to the Elk M1. The outcome arrives as a 'connected', or 'error'/'end', event.
+   */
+  connect() {
+    if (this.connecting || this.connected) {
+      this.log.debug('connect() called while already connecting or connected; ignoring');
+      return;
+    }
+
+    this.connecting = true;
+    this.log.info('Attempting to connect to Elk M1');
+    try {
+      this.elk.connect();
+    } catch (err) {
+      // e.g. an invalid address or port in the configuration
+      this.log.error(`Unable to start connection to Elk M1: ${describeError(err)}`);
+      this.handleDisconnect();
     }
   }
 
   /**
-   * Attempts to establish a connection to the Elk M1 device.
-   * Logs the connection attempt and handles any errors that occur during the process.
-   *
-   * @returns {Promise<void>} A promise that resolves when the connection attempt is complete.
-   * @throws Logs an error message if the connection fails.
+   * Single place that handles a lost or failed connection: closes it, clears the connection state, and schedules
+   * exactly one reconnect with exponential backoff. Safe to call repeatedly; extra calls while a reconnect is
+   * pending are ignored.
    */
-  async connect() {
-    if (this.connecting) {
-      this.log.info('Already attempting to connect to Elk M1');
+  private handleDisconnect() {
+    this.connected = false;
+    this.connecting = false;
+    // Close whatever is left of the connection. Does not emit 'end'.
+    this.elk.disconnect();
+
+    if (this.retryTimer) {
       return;
     }
+    const delay = this.retryDelay;
+    this.retryDelay = Math.min(this.retryDelay * 2, this.maxRetryDelay);
+    this.log.info(`Reconnecting to Elk M1 in ${delay / 1000}s`);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.connect();
+    }, delay);
+  }
 
-    if (this.connected) {
-      this.log.info('Already connected to Elk M1');
-      return;
-    }
-    
-    this.connecting = true;
-    try {
-      this.log.info('Attempting to connect to Elk M1');
-      this.elk.connect();
-    } catch (err) {
-      this.log.error(`Caught ${err} during connect`);
-      this.connecting = false;
+  /**
+   * Returns the handler for the accessory with this UUID. The accessory is restored from cache or created, and its
+   * handler constructed, only the first time; later calls (after a reconnect) return the same handler, so panel
+   * event listeners are never duplicated.
+   */
+  private getOrCreateHandler<T>(
+    uuid: string,
+    name: string,
+    kind: string,
+    device: object,
+    createHandler: (accessory: PlatformAccessory) => T,
+  ): T {
+    const existingHandler = this.handlers.get(uuid);
+    if (existingHandler) {
+      return existingHandler as T;
     }
 
+    let handler: T;
+    const cachedAccessory = this.accessories.find((accessory) => accessory.UUID === uuid);
+    if (cachedAccessory) {
+      this.log.info(`Restoring existing ${kind} from cache:`, cachedAccessory.displayName);
+      cachedAccessory.context.device = device;
+      handler = createHandler(cachedAccessory);
+    } else {
+      this.log.info(`Adding new ${kind}:`, name);
+      const accessory = new this.api.platformAccessory(name, uuid);
+      accessory.context.device = device;
+      handler = createHandler(accessory);
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      this.accessories.push(accessory);
+    }
+    this.handlers.set(uuid, handler);
+    return handler;
   }
 }
