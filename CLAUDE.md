@@ -10,7 +10,7 @@ Homebridge dynamic platform plugin (`platform: "ElkM1"`) that exposes an Elk M1 
 
 - `npm run build` — clean `dist/` and compile with `tsc`
 - `npm run lint` — ESLint with `--fix` and `--max-warnings=0` (any warning fails; note it rewrites files)
-- `npm run watch` — build, `npm link`, then nodemon rebuilds on `src/**/*.ts` changes and runs `homebridge -U ~/.homebridge-elk-dev -D` (path set in `nodemon.json`). That directory lives outside the repo and holds a full Homebridge `config.json` (bridge block + ElkM1 platform; see `sample-config.json`) with real panel credentials — never copy it into the repo. Don't install the published `homebridge-elkm1` globally alongside the linked copy.
+- `npm run watch` — build, `npm link`, then nodemon rebuilds on `src/**/*.ts` changes and runs `hb-service run -U ~/.homebridge-elk-dev --stdout` (set in `nodemon.json`), which starts Homebridge plus the Homebridge UI at http://localhost:8581 (homebridge-config-ui-x 5.x only serves the UI under hb-service). Debug logging comes from `.uix-hb-service-homebridge-startup.json` (`debugMode`) in that directory, not a `-D` flag; the UI's own log viewer is empty because logs go to stdout. That directory lives outside the repo and holds a full Homebridge `config.json` (bridge block + ElkM1 platform; see `sample-config.json`) with real panel credentials — never copy it into the repo. Don't install the published `homebridge-elkm1` globally alongside the linked copy.
 - `prepublishOnly` runs lint + build.
 
 There is no automated test suite; verification is done by running against a real M1 panel via `npm run watch`.

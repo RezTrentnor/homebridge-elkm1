@@ -4,7 +4,7 @@
   ],
   "ext": "ts",
   "ignore": [],
-  "exec": "tsc && homebridge -U ~/.homebridge-elk-dev -D",
+  "exec": "tsc && hb-service run -U ~/.homebridge-elk-dev --stdout",
   "signal": "SIGTERM",
   "env": {
     "NODE_OPTIONS": "--trace-warnings"
