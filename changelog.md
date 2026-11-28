@@ -1,6 +1,14 @@
 Changelog
 =========
 
+4.2.6
+-----
+* Don't report the alarm as triggered while the entry delay is running; HomeKit
+  now only shows an alarm if the panel actually goes into alarm
+* Keep the Home app's arm mode in sync when the panel is armed or disarmed
+  outside HomeKit (e.g. at a keypad)
+* Update homebridge development dependency to 2.5.0
+
 4.2.5
 -----
 * Check connecting state before connecting
