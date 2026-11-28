@@ -96,20 +96,13 @@ export class ElkPanel {
     });
   }
 
-  async getCurrentState(): Promise<number> {
+  getCurrentState(): number {
     this.platform.assertAvailable();
-    try {
-      const armStatusMsg = await this.elk.requestArmingStatus();
-      const areaReport = armStatusMsg.areas[this.area - 1];
-      this.platform.log.debug(`Alarm state = ${areaReport.alarmState}`);
-      const armStatus = this.hkStatusFromElkStatus(areaReport);
-      this.currentState = armStatus;
-      return armStatus;
-    } catch (err) {
-      this.platform.log.error(
-        `Caught error (${err}) trying to get current state of panel`,
-      );
-    }
+    // Answer immediately from the last AS report (the panel sends one on every change) so a slow or dead connection
+    // never stalls HomeKit. The refresh's reply is handled by the AS listener.
+    this.elk.requestArmingStatus().catch((err) => {
+      this.platform.log.debug(`Unable to refresh arming status: ${err}`);
+    });
     return this.currentState;
   }
 

@@ -52,17 +52,20 @@ export class ElkOutput {
 
   }
 
-  async getOutput(): Promise<CharacteristicValue> {
+  getOutput(): CharacteristicValue {
     this.platform.assertAvailable();
-    return this.elk.requestOutputStatusReport().then((outputStatusResponse) => {
+    // Answer immediately from the last known state (kept current by CC messages) so a slow or dead connection never
+    // stalls HomeKit, and refresh in the background.
+    this.elk.requestOutputStatusReport().then((outputStatusResponse) => {
       const isOn = outputStatusResponse.outputs[this.id - 1] === 'On';
-      this.isOn = isOn;
-      return isOn;
-    })
-      .catch((err) => {
-        this.platform.log.error(`Caught error (${err}) trying to get current state of output ${this.id}`);
-        return this.isOn;
-      });
+      if (isOn !== this.isOn) {
+        this.isOn = isOn;
+        this.service.updateCharacteristic(this.platform.Characteristic.On, isOn);
+      }
+    }).catch((err) => {
+      this.platform.log.debug(`Unable to refresh state of output ${this.id}: ${err}`);
+    });
+    return this.isOn;
   }
 
   async setOutput(value: CharacteristicValue) {

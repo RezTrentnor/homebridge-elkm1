@@ -551,6 +551,7 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
    */
   assertAvailable(): void {
     if (!this.available) {
+      this.log.debug('Answered a HomeKit request with No Response because the panel is not connected');
       throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
   }
