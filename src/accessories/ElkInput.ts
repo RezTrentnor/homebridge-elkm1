@@ -86,12 +86,14 @@ export abstract class ElkInput {
     }
 
     async getContact(): Promise<CharacteristicValue> {
+      this.platform.assertAvailable();
       const contactState = this.contactState.contactState;
       this.platform.log.debug('Get contact state ->', contactState);
       return contactState;
     }
 
     async getTamper(): Promise<CharacteristicValue> {
+      this.platform.assertAvailable();
       const tamperState = this.contactState.tamperState;
       this.platform.log.debug('Get tamper state ->', tamperState);
       return tamperState;

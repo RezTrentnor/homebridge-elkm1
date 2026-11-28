@@ -55,6 +55,7 @@ export class ElkTemperature {
 
 
   async getCurrentTemperature(): Promise<CharacteristicValue> {
+    this.platform.assertAvailable();
     return this.currentTemperature;
   }
 

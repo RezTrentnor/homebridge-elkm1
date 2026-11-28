@@ -96,6 +96,8 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
   private hasTemperatureZone = false;
   private connecting = false;
   private connected = false;
+  // True from a completed startup until the connection is lost. While false, accessories report "No Response".
+  private available = false;
 
   /**
    * Constructs a new instance of the platform, initializing configuration, logging, and Homebridge API references.
@@ -227,6 +229,20 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
 
     // add the restored accessory to the accessories cache so we can track if it has already been registered
     this.accessories.push(accessory);
+
+    // Until startup completes and its handler takes over, report "No Response" rather than the cached values,
+    // which may be long out of date (e.g. Homebridge restarting after a power cut, before the panel is back).
+    const unavailable = new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    for (const service of accessory.services) {
+      if (service.UUID === this.Service.AccessoryInformation.UUID) {
+        continue;
+      }
+      for (const characteristic of service.characteristics) {
+        if (characteristic.UUID !== this.Characteristic.Name.UUID) {
+          characteristic.updateValue(unavailable);
+        }
+      }
+    }
   }
 
   /**
@@ -354,6 +370,7 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
       });
       // Only a fully successful startup resets the backoff, so repeated failures after connecting still back off.
       this.retryDelay = this.initialRetryDelay;
+      this.available = true;
       this.log.info('Startup complete');
     } catch (error) {
       this.log.error(`Error retrieving data from M1 panel: ${describeError(error)}`);
@@ -529,6 +546,16 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
   }
 
   /**
+   * Throws HomeKit's "No Response" error unless the panel is connected and startup has completed, so the Home app
+   * doesn't show stale state or accept commands during an outage. Call first in every onGet/onSet handler.
+   */
+  assertAvailable(): void {
+    if (!this.available) {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
+  }
+
+  /**
    * Starts a connection to the Elk M1. The outcome arrives as a 'connected', or 'error'/'end', event.
    */
   connect() {
@@ -556,6 +583,10 @@ export class ElkM1Platform implements DynamicPlatformPlugin {
   private handleDisconnect() {
     this.connected = false;
     this.connecting = false;
+    if (this.available) {
+      this.available = false;
+      this.log.warn('Lost connection to Elk M1; accessories will show No Response in HomeKit until it reconnects');
+    }
     // Close whatever is left of the connection. Does not emit 'end'.
     this.elk.disconnect();
 

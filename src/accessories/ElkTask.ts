@@ -40,12 +40,14 @@ export class ElkTask {
   }
 
   async getTaskState(): Promise<CharacteristicValue> {
+    this.platform.assertAvailable();
     return new Promise((resolve) => {
       resolve(false);
     });
   }
 
   async setTaskState(value: CharacteristicValue) {
+    this.platform.assertAvailable();
     const newState = `${value}` === 'true';
     if (newState) {
       this.elk.activateTask(this.id);

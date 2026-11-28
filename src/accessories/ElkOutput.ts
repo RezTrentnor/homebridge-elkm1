@@ -53,6 +53,7 @@ export class ElkOutput {
   }
 
   async getOutput(): Promise<CharacteristicValue> {
+    this.platform.assertAvailable();
     return this.elk.requestOutputStatusReport().then((outputStatusResponse) => {
       const isOn = outputStatusResponse.outputs[this.id - 1] === 'On';
       this.isOn = isOn;
@@ -65,6 +66,7 @@ export class ElkOutput {
   }
 
   async setOutput(value: CharacteristicValue) {
+    this.platform.assertAvailable();
     const newState = `${value}` === 'true';
     this.platform.log.debug(`Setting output ${this.id} to ${value}  newState = ${newState} currentState = ${this.isOn}`);
     if (newState !== this.isOn) {

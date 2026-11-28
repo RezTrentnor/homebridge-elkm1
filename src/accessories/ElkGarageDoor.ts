@@ -85,18 +85,22 @@ export class ElkGarageDoor {
   }
 
   async getCurrentState(): Promise<CharacteristicValue> {
+    this.platform.assertAvailable();
     return this.currentState;
   }
 
   async getTargetState(): Promise<CharacteristicValue> {
+    this.platform.assertAvailable();
     return this.targetState;
   }
 
   async getObstructionState(): Promise<CharacteristicValue> {
+    this.platform.assertAvailable();
     return this.isObstructed;
   }
 
   async setTargetState(value: CharacteristicValue) {
+    this.platform.assertAvailable();
     this.platform.log.debug(`Asked to set door state to ${value}. Current state=${this.currentState}`);
     if (value !== this.currentState) {
       this.targetState = value as number;

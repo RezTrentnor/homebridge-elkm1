@@ -97,6 +97,7 @@ export class ElkPanel {
   }
 
   async getCurrentState(): Promise<number> {
+    this.platform.assertAvailable();
     try {
       const armStatusMsg = await this.elk.requestArmingStatus();
       const areaReport = armStatusMsg.areas[this.area - 1];
@@ -113,10 +114,12 @@ export class ElkPanel {
   }
 
   getTargetState(): number {
+    this.platform.assertAvailable();
     return this.targetState;
   }
 
   async setTargetState(value: CharacteristicValue) {
+    this.platform.assertAvailable();
     let elkState: ArmMode = ArmMode.Disarm;
     this.platform.log.debug(
       `Set alarm target state = ${value}  Current state = ${this.currentState}`,
