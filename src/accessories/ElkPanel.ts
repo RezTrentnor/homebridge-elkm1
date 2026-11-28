@@ -68,20 +68,31 @@ export class ElkPanel {
 
     this.elk.on('AS', (armStatusMsg: ArmingStatusReport) => {
       const areaReport = armStatusMsg.areas[this.area - 1];
-      this.platform.log.debug(`Alarm state = ${areaReport.alarmState}`);
       const armStatus = this.hkStatusFromElkStatus(areaReport);
-
-      this.currentState = armStatus;
-      this.service.setCharacteristic(
-        this.platform.Characteristic.SecuritySystemCurrentState,
-        armStatus,
+      this.platform.log.debug(
+        `AS area ${this.area}: armStatus=${areaReport.armStatus} armUpState=${areaReport.armUpState} ` +
+        `alarmState=${areaReport.alarmState} -> HomeKit current=${armStatus} (was current=${this.currentState} ` +
+        `target=${this.targetState})`,
       );
+
       if (
         armStatus !==
         this.platform.Characteristic.SecuritySystemCurrentState.ALARM_TRIGGERED
       ) {
+        // Keep HomeKit's target state in sync when the panel is armed or disarmed outside HomeKit
+        // (e.g. at a keypad). Otherwise the Home app is left showing a stale target state.
+        // Update the target before the current state so HomeKit never sees current != target.
         this.targetState = armStatus;
+        this.service.updateCharacteristic(
+          this.platform.Characteristic.SecuritySystemTargetState,
+          armStatus,
+        );
       }
+      this.currentState = armStatus;
+      this.service.updateCharacteristic(
+        this.platform.Characteristic.SecuritySystemCurrentState,
+        armStatus,
+      );
     });
   }
 
