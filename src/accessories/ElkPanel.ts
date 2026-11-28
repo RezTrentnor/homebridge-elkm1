@@ -14,6 +14,11 @@ export class ElkPanel {
 
   private readonly DISARM_DELAY = 2000;
 
+  private static readonly NON_ALARM_STATES = [
+    'No Alarm Active',
+    'Entrance Delay is Active',
+  ];
+
   constructor(
     protected readonly platform: ElkM1Platform,
     protected readonly accessory: PlatformAccessory,
@@ -143,7 +148,9 @@ export class ElkPanel {
   private hkStatusFromElkStatus(area: AreaReport): number {
     let armStatus: number =
       this.platform.Characteristic.SecuritySystemCurrentState.DISARMED;
-    if (area.alarmState === 'No Alarm Active') {
+    // The entrance delay is not an alarm; the user still has time to disarm. Report the armed
+    // state until the panel escalates to an actual alarm condition.
+    if (ElkPanel.NON_ALARM_STATES.includes(area.alarmState)) {
       switch (area.armStatus) {
       case 'Disarmed':
         armStatus =
