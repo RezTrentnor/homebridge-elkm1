@@ -9,6 +9,8 @@ Changelog
 * Accessories show "No Response" in HomeKit while the panel is unreachable
   (including after a Homebridge restart, until the panel is back) instead of
   stale state
+* Reading the security system or output state no longer waits on the panel,
+  which stalled HomeKit ("slow to respond" warnings) on a bad connection
 * Avoid duplicate accessory handlers and event listeners after reconnecting
 * Uses elkmon2 2.0.0 (fork), which buffers partial messages, validates all
   checksums, and cleans up timed-out requests
